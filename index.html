@@ -57,10 +57,13 @@
 
   .ordertype{display:flex;gap:8px;margin-top:12px;}
   .seg{
-    flex:1;text-align:center;padding:9px 0;border:1.5px solid var(--ink);
-    font-family:"Noto Sans TC";font-weight:500;font-size:14px;
-    background:var(--ink);color:#fff;
+    flex:1;text-align:center;padding:9px 0;border:1.5px solid var(--ink);border-radius:0;
+    font-family:"Noto Sans TC";font-weight:500;font-size:14px;cursor:pointer;
+    background:#fff;color:var(--ink);transition:.15s;
   }
+  .seg.active{background:var(--ink);color:#fff;}
+  .ordertype.single .seg{cursor:default;}
+  .zonehint{margin-top:6px;font-family:"Noto Sans TC";font-size:12px;color:#777;}
   .seg small{font-family:"Barlow";font-weight:500;opacity:.8;margin-left:4px;font-size:11px;}
 
   /* combo 提示條 */
@@ -244,9 +247,11 @@
     <div class="brandrow">
       <div class="wordmark">A&nbsp;TO<span class="tri"></span>ST</div>
     </div>
-    <div class="ordertype">
-      <div class="seg">🛵 外送 <small>Delivery</small></div>
+    <div class="ordertype" id="modeTop">
+      <button class="seg active" data-mode="delivery">🛵 外送 <small>Delivery</small></button>
+      <button class="seg hidden-el" data-mode="pickup">🏪 自取 <small>Pickup</small></button>
     </div>
+    <div class="zonehint" id="zoneHint"></div>
     <div class="combohint">
       <span>🎉</span>
       <span>自動湊套餐：每一組「飲料＋輕鬆配」自動折 <b id="comboAmt">$9</b>，不用手動升級。</span>
@@ -254,8 +259,9 @@
     <div class="combohint hidden-el" id="closedBar" style="background:#fdf3f3;border-color:#f3cccc;color:#b42318">⏸ 目前暫停外送預訂，歡迎直接與店家聯繫。</div>
     <div class="rules-entry" id="rulesEntry"><span class="ic">i</span><span>預訂規則</span></div>
     <div class="rules-panel" id="rulesPanel">
-      <div class="inner" id="rulesText">· 最低外送金額 $2000
-· 外送費 $150(剩餘費用店家吸收)
+      <div class="inner" id="rulesText">· 最低外送金額 $2000（自取不限）
+· 外送費：台北市 $150、新北市 $200（剩餘費用店家吸收）
+· 也可選擇到店自取，不收外送費
 · 每一組「飲料＋輕鬆配」自動折 $9
 · 供餐時間 08:30–15:30，請提前預訂</div>
     </div>
@@ -329,8 +335,10 @@ const CONFIG = {
   SLOT_STEP: 30,
   LEAD_HOURS: 0,
 };
-let DELIVERY_FEE = 150;   // 外送費；0 = 免運
-let MIN_ORDER    = 2000;  // 最低外送金額；0 = 不限制
+let DELIVERY_FEE = 150;   // 固定外送費（後台 DeliveryFees 工作表沒資料時才用）；0 = 免運
+let MIN_ORDER    = 2000;  // 最低外送金額（只限外送）；0 = 不限制
+let ZONES = [];           // 依地區的外送費 [{ area:"台北市", fee:150 }, …]，由後台 DeliveryFees 工作表提供
+let MODE = "delivery";    // "delivery" 外送 / "pickup" 自取
 
 /* ---- 內建後備菜單（部署接上 API 後會被後端菜單覆蓋）----
    分類規則：drink:true = 飲料、side:true = 輕鬆配、其餘 = 主餐。
@@ -397,7 +405,85 @@ function comboInfo(){
 }
 function subtotal(){ return state.cart.reduce((n,c)=>n+c.price*c.qty,0); }
 function itemsTotal(){ return subtotal() - comboInfo().discount; }         // 餐點小計 − 套餐折扣
-function grandTotal(){ return itemsTotal() + DELIVERY_FEE; }
+function grandTotal(){ return itemsTotal() + feeNow(); }
+
+/* ---------------- 外送／自取、外送費（與伺服器 Reserve.gs 相同規則；實際金額以伺服器為準） ---------------- */
+const isPickup = () => MODE==="pickup";
+const modeLabel = () => isPickup() ? "自取" : "外送";
+const normArea = s => String(s||"").replace(/\s+/g,"").replace(/臺/g,"台");
+const isOtherArea = a => a==="*" || a==="其他";
+function areaList(){ return ZONES.filter(z=>!isOtherArea(z.area)).map(z=>z.area).join("、"); }
+function zoneText(){
+  return ZONES.map(z=>(isOtherArea(z.area)?"其他地區":z.area)+" "+(z.fee>0?money(z.fee):"免運")).join("・");
+}
+/* 回傳 { fee } / { fee:null, pending:true }（還沒填地址）/ { fee:null, error } */
+function feeInfo(){
+  if(isPickup()) return { fee:0 };
+  if(!ZONES.length) return { fee:DELIVERY_FEE };
+  const addr=normArea(delivery.address);
+  if(!addr) return { fee:null, pending:true };
+  let best=null, bestPos=Infinity, other=null;
+  ZONES.forEach(z=>{
+    if(isOtherArea(z.area)){ if(!other) other=z; return; }
+    const pos=addr.indexOf(normArea(z.area));
+    if(pos===-1) return;
+    if(pos<bestPos || (pos===bestPos && z.area.length>best.area.length)){ best=z; bestPos=pos; }
+  });
+  const hit=best||other;
+  if(!hit) return { fee:null, error:`目前只外送到 ${areaList()}，地址請寫上縣市（例如：台北市…），或改選自取` };
+  return { fee:hit.fee, area:isOtherArea(hit.area)?"其他地區":hit.area };
+}
+function feeNow(){ const f=feeInfo(); return f.fee||0; }
+function belowMin(){ return !isPickup() && MIN_ORDER>0 && itemsTotal()<MIN_ORDER; }
+function checkoutLabel(){ return isPickup() ? "送出自取預訂" : "送出外送預訂"; }
+
+function setMode(m){
+  if(m==="pickup" && CONFIG.PICKUP_ENABLED!==true) m="delivery";
+  MODE=m;
+  document.querySelectorAll("[data-mode]").forEach(b=>b.classList.toggle("active", b.dataset.mode===MODE));
+  if($("#cartSheet").classList.contains("show") && state.cart.length) renderCart();
+}
+document.addEventListener("click", e=>{
+  const b=e.target.closest("[data-mode]"); if(!b || b.classList.contains("hidden-el")) return;
+  if(b.dataset.mode!==MODE) setMode(b.dataset.mode);
+});
+function modeToggleHTML(){
+  if(CONFIG.PICKUP_ENABLED!==true) return "";
+  return `<div class="ordertype" style="margin:10px 0 4px">
+      <button class="seg ${!isPickup()?"active":""}" data-mode="delivery">🛵 外送</button>
+      <button class="seg ${isPickup()?"active":""}" data-mode="pickup">🏪 自取</button>
+    </div>`;
+}
+
+/* 金額區（打地址時只更新這一塊，不會讓輸入框失去焦點） */
+function sumsHTML(){
+  const ci=comboInfo(), f=feeInfo();
+  let feeRow="";
+  if(isPickup()){
+    feeRow=`<div class="sumrow"><span>自取</span><span class="n">免外送費</span></div>`;
+  }else if(f.error){
+    feeRow=`<div class="sumrow" style="color:#d33"><span>外送費</span><span>無法外送</span></div>
+      <div class="sumrow" style="color:#d33;font-size:12.5px;padding-top:0">${esc(f.error)}</div>`;
+  }else if(f.pending){
+    feeRow=`<div class="sumrow"><span>外送費</span><span style="font-size:12.5px;color:#999">填寫地址後計算</span></div>`;
+  }else{
+    feeRow=`<div class="sumrow"><span>外送費${f.area?`（${esc(f.area)}）`:""}</span><span class="n">${f.fee>0?money(f.fee):"免運"}</span></div>`;
+  }
+  return `
+      <div class="sumrow"><span>餐點小計</span><span class="n">${money(subtotal())}</span></div>
+      ${ci.count>0?`<div class="sumrow disc"><span>套餐折扣 × ${ci.count}（飲料＋輕鬆配）</span><span class="n">−${money(ci.discount)}</span></div>`:""}
+      ${feeRow}
+      ${belowMin()?`<div class="sumrow" style="color:#d33">未達最低外送金額 ${money(MIN_ORDER)}（或改選自取）</div>`:""}
+      <div class="sumrow grand"><span>應付金額${f.pending?'<small style="font-size:12px;font-weight:400;color:#999">（未含外送費）</small>':""}</span><span class="n">${money(grandTotal())}</span></div>`;
+}
+function refreshSums(){
+  const box=$("#sumBox"); if(box) box.innerHTML=sumsHTML();
+  const btn=$("#checkoutBtn");
+  if(btn){
+    btn.disabled = belowMin() || !CONFIG.ENABLED || !!feeInfo().error;
+    btn.querySelector(".amt").textContent = money(grandTotal());
+  }
+}
 function cartCount(){ return state.cart.reduce((n,c)=>n+c.qty,0); }
 
 /* ---------------- RENDER：分類 tabs ---------------- */
@@ -521,7 +607,7 @@ function renderCart(){
     return;
   }
   const ci=comboInfo();
-  const below = MIN_ORDER>0 && itemsTotal()<MIN_ORDER;
+  const pk=isPickup();
 
     // 湊套餐小提示：一組套餐 = 主餐＋飲料＋輕鬆配，缺什麼就提示補什麼
   let nudge="";
@@ -547,7 +633,8 @@ function renderCart(){
   }
 
   $("#cartBody").innerHTML=`
-    <div class="sheet-title">購物車 <span style="font-size:13px;font-weight:400;color:#888">· 🛵 外送 Delivery</span></div>
+    <div class="sheet-title">購物車 <span style="font-size:13px;font-weight:400;color:#888">· ${pk?"🏪 自取 Pickup":"🛵 外送 Delivery"}</span></div>
+    ${modeToggleHTML()}
     ${state.cart.map((c,i)=>`
       <div class="cline">
         <div class="ci">
@@ -564,16 +651,17 @@ function renderCart(){
     ${nudge}
 
     <div style="margin-top:18px">
-      <div class="cn" style="font-weight:700;font-size:14px;margin-bottom:10px">外送資訊</div>
+      <div class="cn" style="font-weight:700;font-size:14px;margin-bottom:10px">${pk?"取餐資訊":"外送資訊"}</div>
       <div class="dfield"><label>姓名 <span class="req-star">*</span></label>
         <input id="dName" value="${esc(delivery.name)}" placeholder="您的稱呼"></div>
       <div class="dfield"><label>電話 <span class="req-star">*</span></label>
         <input id="dPhone" type="tel" inputmode="tel" value="${esc(delivery.phone)}" placeholder="09xx-xxx-xxx"></div>
-      <div class="dfield"><label>外送地址 <span class="req-star">*</span></label>
-        <input id="dAddr" value="${esc(delivery.address)}" placeholder="縣市 區 路/街 巷弄號樓"></div>
+      ${pk?"":`<div class="dfield"><label>外送地址 <span class="req-star">*</span></label>
+        <input id="dAddr" value="${esc(delivery.address)}" placeholder="請從縣市寫起，例如：台北市大安區…">
+        ${ZONES.length?`<div style="font-family:'Noto Sans TC';font-size:12px;color:#888;margin-top:5px">外送費：${esc(zoneText())}</div>`:""}</div>`}
       <div class="dfield"><label>統一編號 <span style="font-weight:400;color:#999">（選填）</span></label>
         <input id="dTax" inputmode="numeric" maxlength="8" value="${esc(delivery.taxId)}" placeholder="需要開立公司發票時填寫 8 位數字"></div>
-      <div class="dfield"><label>預訂日期/時間 <span class="req-star">*</span></label>
+      <div class="dfield"><label>${pk?"取餐":"送達"}日期/時間 <span class="req-star">*</span></label>
         <div style="display:flex;gap:8px">
           <input type="date" id="dDate" value="${esc(delivery.date)}" min="${todayStr()}" style="flex:1.2">
           <select id="dTime" style="flex:1">
@@ -586,21 +674,15 @@ function renderCart(){
 
     <div style="margin-top:6px">
       <div class="cn" style="font-weight:700;font-size:14px;margin-bottom:2px">備註</div>
-      <textarea class="note" id="orderNote" rows="2" placeholder="例如：餐點分裝、送到管理室">${esc(orderNote)}</textarea>
+      <textarea class="note" id="orderNote" rows="2" placeholder="${pk?"例如：餐點分裝、幾點到店":"例如：餐點分裝、送到管理室"}">${esc(orderNote)}</textarea>
     </div>
 
-    <div style="margin-top:14px">
-      <div class="sumrow"><span>餐點小計</span><span class="n">${money(subtotal())}</span></div>
-      ${ci.count>0?`<div class="sumrow disc"><span>套餐折扣 × ${ci.count}（飲料＋輕鬆配）</span><span class="n">−${money(ci.discount)}</span></div>`:""}
-      <div class="sumrow"><span>外送費</span><span class="n">${DELIVERY_FEE>0?money(DELIVERY_FEE):"免運"}</span></div>
-      ${below?`<div class="sumrow" style="color:#d33">未達最低外送金額 ${money(MIN_ORDER)}</div>`:""}
-      <div class="sumrow grand"><span>應付金額</span><span class="n">${money(grandTotal())}</span></div>
-    </div>`;
+    <div style="margin-top:14px" id="sumBox">${sumsHTML()}</div>`;
 
     $("#cartFoot").innerHTML=`
     <div style="display:flex;gap:8px;align-items:stretch">
       <button class="btn ghost" id="clearBtn" style="flex:0 0 40%">清空購物車</button>
-      <button class="btn" id="checkoutBtn" style="flex:1" ${(below||!CONFIG.ENABLED)?"disabled":""}><span>送出外送預訂</span><span class="amt">${money(grandTotal())}</span></button>`+
+      <button class="btn" id="checkoutBtn" style="flex:1"><span>${checkoutLabel()}</span><span class="amt"></span></button>`+
     `</div>`;
 
   // 購物車內加減
@@ -616,7 +698,7 @@ function renderCart(){
   });
   $("#dName").oninput =e=>delivery.name=e.target.value;
   $("#dPhone").oninput=e=>delivery.phone=e.target.value;
-  $("#dAddr").oninput =e=>delivery.address=e.target.value;
+  if($("#dAddr")) $("#dAddr").oninput=e=>{ delivery.address=e.target.value; refreshSums(); };
   $("#dTax").oninput  =e=>delivery.taxId=e.target.value;
   $("#dDate").oninput =e=>delivery.date=e.target.value;
   $("#dTime").onchange=e=>delivery.time=e.target.value;
@@ -628,14 +710,13 @@ function renderCart(){
     updateCartBar(); renderCart();
   };
   $("#checkoutBtn").onclick=checkout;
+  refreshSums();
 }
 
 function markBad(sel){
   const el=$(sel); if(!el) return;
   el.classList.add("bad");
-  const key={ "#dName":"name","#dPhone":"phone","#dAddr":"address","#dTax":"taxId","#dDate":"date","#dTime":"time" }[sel];
-  const evt=el.tagName==="SELECT"?"onchange":"oninput";
-  el[evt]=e=>{ el.classList.remove("bad"); delivery[key]=e.target.value; };
+  el.addEventListener(el.tagName==="SELECT"?"change":"input", ()=>el.classList.remove("bad"), { once:true });
   el.focus();
 }
 
@@ -648,28 +729,32 @@ async function checkout(){
 
   if(!delivery.name){ toast("請填寫姓名"); markBad("#dName"); return; }
   if(!/[0-9]{6,}/.test(delivery.phone.replace(/[^0-9]/g,""))){ toast("請填寫正確的電話"); markBad("#dPhone"); return; }
-  if(!delivery.address){ toast("請填寫外送地址"); markBad("#dAddr"); return; }
+  if(isPickup()) delivery.address="";
+  if(!isPickup() && !delivery.address){ toast("請填寫外送地址"); markBad("#dAddr"); return; }
+  const fi=feeInfo();
+  if(fi.error){ toast(fi.error); markBad("#dAddr"); return; }
   delivery.taxId=delivery.taxId.replace(/\s/g,"");
   if(delivery.taxId && !/^\d{8}$/.test(delivery.taxId)){ toast("統一編號需為 8 位數字"); markBad("#dTax"); return; }
   if(!delivery.date){ toast("請選擇預訂日期"); markBad("#dDate"); return; }
   if(!delivery.time){ toast("請選擇預訂時間"); markBad("#dTime"); return; }
-  if(MIN_ORDER>0 && itemsTotal()<MIN_ORDER){ toast(`未達最低外送金額 ${money(MIN_ORDER)}`); return; }
+  if(belowMin()){ toast(`未達最低外送金額 ${money(MIN_ORDER)}，或改選自取`); return; }
   if(!CONFIG.ENABLED){ toast("目前暫停外送預訂"); return; }
 
   const ci=comboInfo();
   const payload={
-    orderType:"delivery",
-    typeLabel:"外送 Delivery",
+    orderType: MODE,                 // "delivery" / "pickup"（伺服器依此判斷外送或自取）
+    deliveryType: MODE,
+    typeLabel: modeLabel(),
     items: state.cart.map(c=>({ id:c.id, temp:c.temp||null, name:c.name, sub:c.sub||"", type:c.type, price:c.price, qty:c.qty })),
     count: cartCount(),
     combo: { count:ci.count, discount:ci.discount },   // 套餐組數 & 折扣（寫入後端）
     subtotal: subtotal(),
-    deliveryFee: DELIVERY_FEE,
+    deliveryFee: feeNow(),
     total: grandTotal(),
     customer:{
       name: delivery.name,
       phone: delivery.phone,
-      address: delivery.address,
+      address: isPickup() ? "" : delivery.address,
       taxId: delivery.taxId,
       time: (delivery.date && delivery.time)?`${delivery.date} ${delivery.time}`:(delivery.time||delivery.date||"盡快")
     },
@@ -694,9 +779,10 @@ async function checkout(){
       payload.subtotal=data.subtotal; payload.total=data.total; payload.deliveryFee=data.deliveryFee;
       ci.count=data.comboCount; ci.discount=data.discount;
     }
+    if(data.deliveryType) payload.deliveryType=data.deliveryType;   // 伺服器實際判定的類型
   }catch(err){
     console.error(err);
-    if(btn){ btn.disabled=false; btn.querySelector("span").textContent="送出外送預訂"; }
+    if(btn){ btn.disabled=false; btn.querySelector("span").textContent=checkoutLabel(); }
     toast(err.server ? err.message : "送出失敗，請檢查網路後再試一次");
     return;
   }
@@ -714,10 +800,11 @@ async function checkout(){
   }
 
   const sub=payload.subtotal;
+  const pk=payload.deliveryType==="pickup";
   $("#cartBody").innerHTML=`
     <div id="receiptCapture" style="background:#fff;padding:0 24px">
       <div class="done">
-        <div class="check">🛵</div>
+        <div class="check">${pk?"🏪":"🛵"}</div>
         <h2>預訂已送出，等待店家確認</h2>
         <p>預訂編號</p>
         <div class="onum" style="font-size:34px">${esc(orderNo)}</div>
@@ -736,20 +823,22 @@ async function checkout(){
       <div style="margin-top:14px">
         <div class="sumrow"><span>餐點小計</span><span class="n">${money(sub)}</span></div>
         ${ci.count>0?`<div class="sumrow disc"><span>套餐折扣 × ${ci.count}</span><span class="n">−${money(ci.discount)}</span></div>`:""}
-        <div class="sumrow"><span>外送費</span><span class="n">${payload.deliveryFee>0?money(payload.deliveryFee):"免運"}</span></div>
+        ${pk?`<div class="sumrow"><span>自取</span><span class="n">免外送費</span></div>`
+            :`<div class="sumrow"><span>外送費</span><span class="n">${payload.deliveryFee>0?money(payload.deliveryFee):"免運"}</span></div>`}
         <div class="sumrow grand"><span>應付金額</span><span class="n">${money(payload.total)}</span></div>
       </div>
       <div style="margin-top:18px">
-        <div class="cn" style="font-weight:700;font-size:14px;margin-bottom:6px">外送資訊</div>
+        <div class="cn" style="font-weight:700;font-size:14px;margin-bottom:6px">${pk?"取餐資訊":"外送資訊"}</div>
         <p style="color:#666;font-size:13px;line-height:1.8;margin:0">
-          收件人：${esc(payload.customer.name)}<br>
+          類型：${pk?"🏪 到店自取":"🛵 外送"}<br>
+          ${pk?"取餐人":"收件人"}：${esc(payload.customer.name)}<br>
           電話：${esc(payload.customer.phone)}<br>
-          地址：${esc(payload.customer.address)}<br>
+          ${pk?"":`地址：${esc(payload.customer.address)}<br>`}
           ${payload.customer.taxId?`統一編號：${esc(payload.customer.taxId)}<br>`:""}
-          預訂日期/時間：${esc(payload.customer.time)}${payload.note?`<br>備註：${esc(payload.note)}`:""}
+          ${pk?"取餐":"送達"}日期/時間：${esc(payload.customer.time)}${payload.note?`<br>備註：${esc(payload.note)}`:""}
         </p>
       </div>
-      <p style="margin-top:16px;text-align:center;color:#999;font-size:13px">我們已收到預訂，確認後會依約定時間為您配送 💛</p>
+      <p style="margin-top:16px;text-align:center;color:#999;font-size:13px">${pk?"我們已收到預訂，確認後請依約定時間到店取餐 💛":"我們已收到預訂，確認後會依約定時間為您配送 💛"}</p>
     </div>`;
   $("#cartFoot").innerHTML = LIFF_READY && liff.isInClient()
     ? `<div style="display:flex;gap:8px"><button class="btn ghost" id="downloadOrder" style="flex:1"><span>下載</span><span class="amt">PNG</span></button>`+
@@ -802,17 +891,19 @@ function receiptFlex(orderNo, p, ci){
   if(p.items.length>MAX) items.push({ type:"text", text:`…另有 ${p.items.length-MAX} 項`, size:"xs", color:"#888888" });
   const sums=[ row("餐點小計", money(p.subtotal)) ];
   if(ci.count>0) sums.push(row(`套餐折扣 × ${ci.count}`, "−"+money(ci.discount), { color:"#0a7d33" }));
-  sums.push(row("外送費", p.deliveryFee>0?money(p.deliveryFee):"免運"));
-  const infos=[ info("送達", p.customer.time), info("收件人", p.customer.name+"　"+p.customer.phone), info("地址", p.customer.address) ];
+  const pk=p.deliveryType==="pickup";
+  sums.push(pk ? row("自取", "免外送費") : row("外送費", p.deliveryFee>0?money(p.deliveryFee):"免運"));
+  const infos=[ info(pk?"取餐":"送達", p.customer.time), info(pk?"取餐人":"收件人", p.customer.name+"　"+p.customer.phone) ];
+  if(!pk) infos.push(info("地址", p.customer.address));
   if(p.customer.taxId) infos.push(info("統編", p.customer.taxId));
   if(p.note) infos.push(info("備註", p.note));
   return {
     type:"flex",
-    altText:`【外送預訂】${orderNo}　應付 ${money(p.total)}`,
+    altText:`【${pk?"自取":"外送"}預訂】${orderNo}　應付 ${money(p.total)}`,
     contents:{
       type:"bubble",
       header:{ type:"box", layout:"vertical", backgroundColor:"#111111", paddingAll:"16px", contents:[
-        { type:"text", text:"🛵 外送預訂", color:"#ffffff", weight:"bold", size:"lg" },
+        { type:"text", text:pk?"🏪 自取預訂":"🛵 外送預訂", color:"#ffffff", weight:"bold", size:"lg" },
         { type:"text", text:orderNo, color:"#bbbbbb", size:"sm", margin:"sm" }
       ]},
       body:{ type:"box", layout:"vertical", spacing:"sm", contents:
@@ -830,12 +921,14 @@ function receiptFlex(orderNo, p, ci){
 }
 /* Flex 傳送失敗時的純文字備案（開頭固定為【外送預訂】，機器人不會回話） */
 function receiptText(orderNo, p, ci){
-  return [`【外送預訂】${orderNo}`, ""]
+  const pk=p.deliveryType==="pickup";
+  return [`【外送預訂】${orderNo}${pk?"（自取）":""}`, ""]
     .concat(p.items.map(c=>`・${c.name}${c.sub?`（${c.sub}）`:""} × ${c.qty}　${money(c.price*c.qty)}`))
     .concat(["", `餐點小計 ${money(p.subtotal)}`])
     .concat(ci.count>0?[`套餐折扣 × ${ci.count}　−${money(ci.discount)}`]:[])
-    .concat([`外送費 ${p.deliveryFee>0?money(p.deliveryFee):"免運"}`, `應付金額 ${money(p.total)}`, "",
-      `送達：${p.customer.time}`, `收件人：${p.customer.name} ${p.customer.phone}`, `地址：${p.customer.address}`])
+    .concat([pk?"自取 免外送費":`外送費 ${p.deliveryFee>0?money(p.deliveryFee):"免運"}`, `應付金額 ${money(p.total)}`, "",
+      `${pk?"取餐":"送達"}：${p.customer.time}`, `${pk?"取餐人":"收件人"}：${p.customer.name} ${p.customer.phone}`])
+    .concat(pk?[]:[`地址：${p.customer.address}`])
     .concat(p.customer.taxId?[`統編：${p.customer.taxId}`]:[])
     .concat(p.note?[`備註：${p.note}`]:[])
     .concat(["", "⏳ 等待店家確認"]).join("\n").slice(0, 4900);
@@ -889,6 +982,8 @@ function loadMenu(){
         Object.assign(CONFIG, data.config);
         if(typeof data.config.DELIVERY_FEE==="number") DELIVERY_FEE=data.config.DELIVERY_FEE;
         if(typeof data.config.MIN_ORDER==="number") MIN_ORDER=data.config.MIN_ORDER;
+        if(Array.isArray(data.config.DELIVERY_ZONES)) ZONES=data.config.DELIVERY_ZONES
+          .filter(z=>z && z.area && isFinite(+z.fee)).map(z=>({ area:String(z.area), fee:Math.max(0,Math.round(+z.fee)) }));
       }
     }
   }).catch(err=>{ console.warn("菜單載入失敗，改用內建菜單：", err); });
@@ -897,6 +992,12 @@ function applyConfigToPage(){
   $("#comboAmt").textContent = money(CONFIG.COMBO_DISCOUNT);
   if(CONFIG.RULES) $("#rulesText").textContent = CONFIG.RULES;
   $("#closedBar").classList.toggle("hidden-el", CONFIG.ENABLED!==false);
+  // 自取：伺服器有提供（PICKUP_ENABLED）才顯示，舊版伺服器只顯示外送
+  const pickupOn = CONFIG.PICKUP_ENABLED===true;
+  document.querySelectorAll('#modeTop [data-mode="pickup"]').forEach(b=>b.classList.toggle("hidden-el", !pickupOn));
+  $("#modeTop").classList.toggle("single", !pickupOn);
+  $("#zoneHint").textContent = ZONES.length ? "外送費：" + zoneText() : "";
+  setMode(MODE);
 }
 async function init(){
   if(!/^https:\/\/script\.google\.com\//.test(API_URL)){
